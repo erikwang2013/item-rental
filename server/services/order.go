@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"math/rand"
 	"time"
 
 	"github.com/erikwang2013/item-rental/server/models"
@@ -64,10 +63,10 @@ func CheckAvailability(newRange DateRange, existing []DateRange, stock int) erro
 	return nil
 }
 
-// GenerateOrderNo 生成唯一订单号：ORD + 毫秒时间戳 + 8 位随机数。
-// 高并发下即使同一毫秒也有 10^8 分之一量级的碰撞空间，DB 唯一索引兜底。
+// GenerateOrderNo 生成唯一订单号：ORD + snowflake ID。
+// 节点号唯一时跨实例不冲突、进程内单调递增；DB 唯一索引仍兜底。
 func GenerateOrderNo() string {
-	return fmt.Sprintf("ORD%d%08d", time.Now().UnixMilli(), rand.Intn(100000000))
+	return fmt.Sprintf("ORD%d", NextID())
 }
 
 // BuildOrder 校验下单输入并构建订单草稿（status=0 待支付），供 controller 落库。

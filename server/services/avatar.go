@@ -10,10 +10,19 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/beego/beego/v2/server/web"
 )
 
 // AvatarMaxBytes 头像大小上限（4MB）
 const AvatarMaxBytes = 4 << 20
+
+// UploadDir 上传文件根目录（app.conf upload_dir，默认 static/uploads）。
+// 多实例负载均衡部署须指向共享存储（NFS/云盘挂载），否则各实例上传的
+// 图片互不可见；上传/删除与静态服务（main.go SetStaticPath）共用此目录。
+func UploadDir() string {
+	return web.AppConfig.DefaultString("upload_dir", "static/uploads")
+}
 
 var (
 	// ErrUploadTooLarge 上传文件超过大小上限

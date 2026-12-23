@@ -47,6 +47,7 @@ bash scripts/e2e-smoke.sh   # 需 MySQL;REBUILD_DB=1 时重建 rental 库
 | PII 密钥 | `ITEM_RENTAL_PII_KEY` 64 位 hex |
 | JWT 密钥 | `ITEM_RENTAL_JWT_SECRET` 强随机(32+ 字节) |
 | 微信支付 | `WECHAT_MOCK=0` + 商户号/密钥/回调地址/证书 |
-| Redis | 多实例部署 `redis_enabled=true` |
+| Redis | 多实例部署 `redis_enabled=true` + `multi_instance=true` |
+| 上传目录 | 多实例部署 `upload_dir` 指向共享存储(否则各实例图片互不可见) |
 | CORS | 生产收紧 `cors_allow_origins` |
 | 数据库 | 生产关闭 dev 自动建表(`BEEGO_RUNMODE=prod`) |

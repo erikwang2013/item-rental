@@ -65,8 +65,8 @@ func (g *gateway) HandleNotify(rawXML []byte) error {
 		}
 		return err
 	}
-	// 已退款支付单的迟到回调：直接确认，避免把已退款订单重新标为已支付
-	if pay.Status == models.PaymentStatusRefunded {
+	// 已退款/退款中支付单的迟到回调：直接确认，避免把已退款订单重新标为已支付
+	if pay.Status == models.PaymentStatusRefunded || pay.Status == models.PaymentStatusRefunding {
 		return nil
 	}
 	// ---- 金额校验 ----

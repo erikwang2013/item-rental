@@ -49,12 +49,28 @@ func (c *PaymentController) UnifiedOrder() {
 		return
 	}
 
-	o := orm.NewOrm()
+	// 阶段一：事务 + 订单行锁串行化同一订单的支付单创建，防止并发请求
+	// 各自建出 pending 支付单（跨实例同样生效，锁在共享 MySQL 上）。
+	tx, err := orm.NewOrm().Begin()
+	if err != nil {
+		c.Fail(500, "创建支付单失败")
+		return
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
 
-	// 查询订单，校验归属与可支付状态
-	order := &models.Order{OrderNo: req.OrderNo}
-	if err := o.Read(order, "order_no"); err != nil {
-		c.Fail(404, "订单不存在")
+	order := &models.Order{}
+	if err := tx.QueryTable(new(models.Order)).
+		Filter("order_no", req.OrderNo).ForUpdate().One(order); err != nil {
+		if err == orm.ErrNoRows {
+			c.Fail(404, "订单不存在")
+		} else {
+			c.Fail(500, "查询订单失败")
+		}
 		return
 	}
 	if order.RenterId != uid {
@@ -66,16 +82,16 @@ func (c *PaymentController) UnifiedOrder() {
 		return
 	}
 
-	// 退款抢占后订单为待支付但已有一笔成功支付：禁止再发起支付，
+	// 退款抢占后订单为待支付但已有一笔成功支付（或退款中）：禁止再发起支付，
 	// 否则用户二次扣款，后续退款只会处理最新一笔，旧成功单被遗留。
-	if n, err := o.QueryTable(new(models.Payment)).
+	if n, err := tx.QueryTable(new(models.Payment)).
 		Filter("order_id", order.Id).
-		Filter("status", models.PaymentStatusSuccess).
+		Filter("status__in", []int{models.PaymentStatusSuccess, models.PaymentStatusRefunding}).
 		Count(); err != nil {
 		c.Fail(500, "查询支付单失败")
 		return
 	} else if n > 0 {
-		c.Fail(409, "订单已有成功支付，请重试退款或取消")
+		c.Fail(409, "订单已有成功支付或退款处理中，请重试退款或取消")
 		return
 	}
 
@@ -84,7 +100,7 @@ func (c *PaymentController) UnifiedOrder() {
 	var existing models.Payment
 	var payID int64
 	var outTradeNo string
-	err := o.QueryTable(new(models.Payment)).
+	err = tx.QueryTable(new(models.Payment)).
 		Filter("order_id", order.Id).
 		Filter("status", models.PaymentStatusPending).
 		OrderBy("-id").
@@ -94,7 +110,7 @@ func (c *PaymentController) UnifiedOrder() {
 			payID, outTradeNo = existing.Id, existing.OutTradeNo
 		} else {
 			// 过期/换渠道：旧待支付单置为失败，随后新建
-			if _, err := o.QueryTable(new(models.Payment)).
+			if _, err := tx.QueryTable(new(models.Payment)).
 				Filter("id", existing.Id).
 				Filter("status", models.PaymentStatusPending).
 				Update(map[string]any{"status": models.PaymentStatusFailed}); err != nil {
@@ -118,14 +134,19 @@ func (c *PaymentController) UnifiedOrder() {
 			Amount:     order.RentAmount,
 			Status:     models.PaymentStatusPending,
 		}
-		if _, err := o.Insert(pay); err != nil {
+		if _, err := tx.Insert(pay); err != nil {
 			c.Fail(500, "创建支付单失败")
 			return
 		}
 		payID = pay.Id
 	}
+	if err := tx.Commit(); err != nil {
+		c.Fail(500, "创建支付单失败")
+		return
+	}
+	committed = true
 
-	// 调用微信网关统一下单
+	// 阶段二：调网关。网络调用放在事务外，避免持行锁等待外部 IO。
 	clientIP := c.Ctx.Input.IP()
 	gw := payments.DefaultGateway()
 	res, err := gw.CreatePrepay(payments.UnifiedOrderReq{
@@ -141,23 +162,11 @@ func (c *PaymentController) UnifiedOrder() {
 		return
 	}
 
-	// mock 模式没有真实微信支付：服务端直接完成支付，
-	// 前端沿用"发起支付后轮询订单状态"的逻辑即可（mock 回调已在 HandleNotify 拒绝）。
+	// 阶段三（mock）：支付成功与订单 0->1 在同一事务内提交，
+	// 中断时整体回滚，不会留下"支付成功但订单待支付"的中间态。
 	if res.Mock {
-		txID := "MOCK-" + outTradeNo
-		// 条件更新：0 行说明支付单已成功，视为幂等成功
-		if _, err := o.QueryTable(new(models.Payment)).
-			Filter("id", payID).
-			Filter("status", models.PaymentStatusPending).
-			Update(map[string]any{
-				"status":         models.PaymentStatusSuccess,
-				"transaction_id": txID,
-			}); err != nil {
-			c.Fail(500, "mock 支付失败")
-			return
-		}
-		if err := payments.NewOrderService().MarkPaid(order.OrderNo, txID); err != nil {
-			c.Fail(500, "mock 支付失败: "+err.Error())
+		if code, msg := completeMockPayment(order.Id, payID, "MOCK-"+outTradeNo); code != 0 {
+			c.Fail(code, msg)
 			return
 		}
 	}
@@ -169,131 +178,77 @@ func (c *PaymentController) UnifiedOrder() {
 	})
 }
 
-// refundRequest 退款请求
-// OrderId 为 snowflake 字符串形态(snowflake id > 2^53,JS 数字不安全,契约与 item_id 一致)
-type refundRequest struct {
-	OrderId      string `json:"order_id"`      // 订单ID(snowflake 字符串)
-	RefundReason string `json:"refund_reason"` // 退款原因（可选）
-}
-
-// Refund 发起退款（需登录，仅订单租客或房东可操作）。
-// POST /api/v1/pay/refund
-// 请求：{"order_id":1,"refund_reason":"拍错了"}
-// 流程：校验归属/支付状态 -> 抢占订单 1待取->0待支付（与取货互斥）-> 调用微信退款（mock 直接成功）
-// -> 仅标记支付单已退款（订单保持待支付）
-func (c *PaymentController) Refund() {
-	uid, ok := middleware.GetUserID(c.Ctx)
-	if !ok {
-		c.Fail(401, "未登录")
-		return
-	}
-
-	var req refundRequest
-	if err := c.Ctx.BindJSON(&req); err != nil {
-		c.Fail(400, "参数错误")
-		return
-	}
-	orderId, err := strconv.ParseInt(req.OrderId, 10, 64)
-	if err != nil || orderId <= 0 {
-		c.Fail(400, "参数错误")
-		return
-	}
-
-	o := orm.NewOrm()
-	order := &models.Order{Id: orderId}
-	if err := o.Read(order); err != nil {
-		c.Fail(404, "订单不存在")
-		return
-	}
-	if order.RenterId != uid && order.OwnerId != uid {
-		c.Fail(403, "无权操作该订单")
-		return
-	}
-	// 退款守卫：1待取先抢占回 0（与取货 1->2 互斥）；0待支付仅允许"微信已退款但
-	// 标记支付单失败"的重试；租赁中/待归还/已归还/违约一律拒绝。
-	// 支付单必须按成功状态筛选：换渠道后旧单可能被置 Failed 但用户实际已付款。
-	// 订单已绑定支付流水时再按 transaction_id 过滤，确保退的是订单当前这笔支付。
-	payQuery := o.QueryTable(new(models.Payment)).
-		Filter("order_id", order.Id).
-		Filter("status", models.PaymentStatusSuccess)
-	if order.PayTradeNo != "" {
-		payQuery = payQuery.Filter("transaction_id", order.PayTradeNo)
-	}
-	var pay models.Payment
-	payErr := payQuery.OrderBy("-id").One(&pay)
-
-	switch order.Status {
-	case models.OrderStatusToPickup:
-		if payErr != nil {
-			c.Fail(404, "支付单不存在")
-			return
-		}
-		// 调网关前先抢占 1->0：并发取货时只有一方条件更新成功，
-		// 避免钱退了订单却已进入租赁中。
-		update := map[string]any{"status": models.OrderStatusPending}
-		if order.PayTradeNo == "" {
-			// 历史数据回填支付流水：退款期间同 tx 的迟到回调才能判定为 Done，
-			// 不会把订单重新标回已支付。
-			update["pay_trade_no"] = pay.TransactionId
-		}
-		n, err := o.QueryTable(new(models.Order)).
-			Filter("id", order.Id).
-			Filter("status", models.OrderStatusToPickup).
-			Update(update)
-		if err != nil {
-			c.Fail(500, "更新订单状态失败")
-			return
-		}
-		if n == 0 {
-			c.Fail(409, "订单状态已变化")
-			return
-		}
-	case models.OrderStatusPending:
-		// 上次退款成功后标记支付单失败的重试：订单已是待支付，无需抢占。
-		// 必须确认退的就是订单当前支付流水，否则回调与退款并发会产生"待取+已退款"。
-		if payErr != nil {
-			c.Fail(404, "支付单不存在")
-			return
-		}
-		if order.PayTradeNo == "" || order.PayTradeNo != pay.TransactionId {
-			c.Fail(409, "订单支付流水未绑定，请稍后重试或改用取消")
-			return
-		}
-	default:
-		c.Fail(409, "当前订单状态不允许退款")
-		return
-	}
-
-	// 调用微信退款（mock 模式直接成功）；退款单号按支付单固定，重试时微信幂等
-	refundNo := payments.RefundNo(pay.OutTradeNo)
-	gw := payments.DefaultGateway()
-	res, err := gw.Refund(payments.RefundReq{
-		OutTradeNo: pay.OutTradeNo,
-		TotalFee:   pay.Amount,
-		RefundFee:  pay.Amount,
-		RefundNo:   refundNo,
-	})
+// completeMockPayment 完成 mock 支付：单事务内锁订单行，把支付单 0->1
+// 且订单 0->1（绑定支付流水）一起提交。返回 0 表示成功，否则为对外 code/msg。
+// 订单已被并发取消/支付时作废本次待支付单（mock 未真实扣款），返回 409。
+func completeMockPayment(orderID, payID int64, txID string) (int, string) {
+	tx, err := orm.NewOrm().Begin()
 	if err != nil {
-		// 不回滚 0->1：网关错误下退款结果不确定（可能已退款但响应丢失），
-		// 回滚会让订单重新可 pickup，形成"已退款但可租赁"的状态。
-		// 订单保持 0 即阻止取货；可直接重试本接口（RefundNo 固定、微信幂等），
-		// 或走取消流程补退款。
-		c.Fail(500, "退款失败，请重试: "+err.Error())
-		return
+		return 500, "mock 支付失败"
 	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
 
-	// 退款成功：只标记支付单 1->3，绝不重置订单——订单已抢占为待支付，
-	// 用 MarkRefunded 会把并发重新支付后的订单错误重置回 0。
-	if err := payments.NewOrderService().MarkPaymentRefunded(pay.OutTradeNo); err != nil {
-		c.Fail(500, "退款处理失败: "+err.Error())
-		return
+	order := models.Order{Id: orderID}
+	if err := tx.ReadForUpdate(&order); err != nil {
+		return 500, "mock 支付失败"
 	}
-
-	c.OK(map[string]any{
-		"refund_id": res.RefundID,
-		"refund_no": refundNo,
-		"mock":      res.Mock,
-	})
+	pay := models.Payment{Id: payID}
+	if err := tx.Read(&pay); err != nil {
+		return 500, "mock 支付失败"
+	}
+	if pay.Status == models.PaymentStatusSuccess {
+		// 并发请求复用了同一支付单：订单已绑定本笔流水则幂等成功
+		if order.Status == models.OrderStatusToPickup && order.PayTradeNo == txID {
+			return 0, ""
+		}
+		return 409, "订单状态已变化"
+	}
+	if pay.Status != models.PaymentStatusPending {
+		return 409, "支付单状态不允许支付"
+	}
+	if order.Status != models.OrderStatusPending {
+		// 订单已取消/已支付：作废待支付单，避免支付成功挂在非待支付订单上
+		if _, err := tx.QueryTable(new(models.Payment)).
+			Filter("id", payID).
+			Filter("status", models.PaymentStatusPending).
+			Update(map[string]any{"status": models.PaymentStatusFailed}); err != nil {
+			return 500, "mock 支付失败"
+		}
+		if err := tx.Commit(); err != nil {
+			return 500, "mock 支付失败"
+		}
+		committed = true
+		return 409, "订单状态已变化，请重新下单"
+	}
+	if _, err := tx.QueryTable(new(models.Payment)).
+		Filter("id", payID).
+		Filter("status", models.PaymentStatusPending).
+		Update(map[string]any{
+			"status":         models.PaymentStatusSuccess,
+			"transaction_id": txID,
+		}); err != nil {
+		return 500, "mock 支付失败"
+	}
+	n, err := tx.QueryTable(new(models.Order)).
+		Filter("id", orderID).
+		Filter("status", models.OrderStatusPending).
+		Update(map[string]any{
+			"status":       models.OrderStatusToPickup,
+			"pay_trade_no": txID,
+		})
+	if err != nil || n == 0 {
+		return 500, "mock 支付失败"
+	}
+	if err := tx.Commit(); err != nil {
+		return 500, "mock 支付失败"
+	}
+	committed = true
+	return 0, ""
 }
 
 // Notify 接收微信支付回调（公开，内部做验签）。

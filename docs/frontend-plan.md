@@ -153,7 +153,7 @@
 | `order.status` | 订单状态（见 §4） |
 | `payment.status` | 0 待支付 / 1 成功 / 2 失败 / 3 已退款 |
 | `order.pay_trade_no` | 关联支付单号（取 `payments.out_trade_no`） |
-| 订单号格式 | `ORD+时间戳+8位随机`；支付单 `RENT+时间戳+订单ID`；退款单 `REF+时间戳+订单ID` |
+| 订单号格式 | `ORD+snowflake ID`；支付单 `RENT+时间戳+订单ID`；退款单 `REF+支付单号` |
 | 主键 id | **snowflake 字符串契约**:users/items/orders/payments 的 `id` 及引用域(`owner_id`/`renter_id`/`item_id`/`order_id`/`user_id`/owner·renter 子对象 `id`)在 JSON 中一律为**字符串**(>2^53 超 JS Number 安全整数);客户端不得 `Number()/parseInt()` 强转,比较用字符串等值;请求体 `item_id`/`order_id` 传字符串。`category_id` 等枚举仍为数字。flutter 端 Dart int64 安全,`int.tryParse` 双形态容错 |
 
 ---

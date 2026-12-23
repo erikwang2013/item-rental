@@ -124,7 +124,7 @@ BEEGO_RUNMODE=prod ./server                 # 或容器内运行
 # 需先提供 server/conf/prod.app.conf，详见 docs/config-runbook.md
 ```
 
-> 必设密钥/env(缺失即 fail-fast):`ITEM_RENTAL_JWT_SECRET`、`ITEM_RENTAL_PII_KEY`、`WECHAT_MOCK=0` + 商户配置;多实例需 `redis_enabled=true`——完整键表与启动前必检见 [docs/config-runbook.md](docs/config-runbook.md);上线前置 gate 清单见 [docs/task.md §11](docs/task.md)。
+> 必设密钥/env(缺失即 fail-fast):`ITEM_RENTAL_JWT_SECRET`、`ITEM_RENTAL_PII_KEY`、`WECHAT_MOCK=0` + 商户配置;多实例需 `redis_enabled=true` + `multi_instance=true`、唯一的 `snowflake_node`(或 `ITEM_RENTAL_SNOWFLAKE_NODE`)以及共享存储的 `upload_dir`——完整键表与启动前必检见 [docs/config-runbook.md](docs/config-runbook.md);上线前置 gate 清单见 [docs/task.md §11](docs/task.md)。
 > 端口占用等坑位详见 [docs/design.md](docs/design.md) 排查要点。
 
 ### 推送与版本发布(推送规则)

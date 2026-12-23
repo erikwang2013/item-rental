@@ -16,8 +16,10 @@ import (
 	"github.com/erikwang2013/item-rental/server/services"
 )
 
-// avatarDir 头像保存目录（相对进程 CWD=server/，与 main.go SetStaticPath("/static","static") 同基准）
-const avatarDir = "static/uploads/avatars"
+// avatarDir 头像保存目录（相对 upload_dir 根目录；多实例可配共享存储）
+func avatarDir() string {
+	return filepath.Join(services.UploadDir(), "avatars")
+}
 
 // UploadAvatar 上传头像（需登录，仅本人）
 // POST /api/v1/user/avatar  multipart 字段 file（jpg/jpeg/png/webp，≤4MB）
@@ -51,7 +53,7 @@ func (c *UserController) UploadAvatar() {
 
 	// 文件名自生成（不信任客户端文件名，杜绝路径穿越）
 	name := fmt.Sprintf("%d_%d.%s", uid, time.Now().UnixMilli(), ext)
-	if err := services.SaveUpload(hdr, avatarDir, name, services.AvatarMaxBytes); err != nil {
+	if err := services.SaveUpload(hdr, avatarDir(), name, services.AvatarMaxBytes); err != nil {
 		code, msg := uploadErr(err)
 		c.Fail(code, msg)
 		return
@@ -61,7 +63,7 @@ func (c *UserController) UploadAvatar() {
 	oldAvatar := user.Avatar
 	user.Avatar = url
 	if _, err := o.Update(&user, "avatar"); err != nil {
-		_ = os.Remove(filepath.Join(avatarDir, name))
+		_ = os.Remove(filepath.Join(avatarDir(), name))
 		c.Fail(500, "更新失败")
 		return
 	}
@@ -72,7 +74,7 @@ func (c *UserController) UploadAvatar() {
 // deleteOldAvatar 尽力删除本人旧头像文件，删除失败忽略（不影响响应）。
 func deleteOldAvatar(uid int64, oldURL, newURL string) {
 	if name := localAvatarFileName(uid, oldURL, newURL); name != "" {
-		_ = os.Remove(filepath.Join(avatarDir, name))
+		_ = os.Remove(filepath.Join(avatarDir(), name))
 	}
 }
 

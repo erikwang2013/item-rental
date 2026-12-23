@@ -12,8 +12,10 @@ import (
 	"github.com/erikwang2013/item-rental/server/services"
 )
 
-// itemImageDir 物品图片保存目录（相对进程 CWD=server/，与 avatarDir 同基准）
-const itemImageDir = "static/uploads/items"
+// itemImageDir 物品图片保存目录（相对 upload_dir 根目录，与 avatarDir 同基准）
+func itemImageDir() string {
+	return filepath.Join(services.UploadDir(), "items")
+}
 
 // maxItemImages 一次上传最多张数（对齐服务端 images JSON 数组 ≤9 校验）
 const maxItemImages = 9
@@ -49,7 +51,7 @@ func (c *ItemController) Upload() {
 			return
 		}
 		name := fmt.Sprintf("%d_%d_%d.%s", uid, ms, i, ext)
-		if err := services.SaveUpload(fh, itemImageDir, name, services.AvatarMaxBytes); err != nil {
+		if err := services.SaveUpload(fh, itemImageDir(), name, services.AvatarMaxBytes); err != nil {
 			c.cleanupItemImages(names)
 			code, msg := uploadErr(err)
 			c.Fail(code, msg)
@@ -68,7 +70,7 @@ func (c *ItemController) Upload() {
 // cleanupItemImages 删除已落盘文件（整批失败时调用，避免残留）
 func (c *ItemController) cleanupItemImages(names []string) {
 	for _, n := range names {
-		_ = os.Remove(filepath.Join(itemImageDir, n))
+		_ = os.Remove(filepath.Join(itemImageDir(), n))
 	}
 }
 

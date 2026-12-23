@@ -17,10 +17,10 @@ type OrderService interface {
 	MarkPaid(orderNo, transactionId string) error
 	// MarkRefunded 标记支付单已退款。
 	// outTradeNo 为商户订单号（payments.out_trade_no）。
-	// 条件更新支付单 1成功 -> 3已退款（幂等），并把关联订单从 1待取 重置回 0待支付，
+	// 条件更新支付单 1成功/4退款中 -> 3已退款（幂等），并把关联订单从 1待取 重置回 0待支付，
 	// 使订单重新可处理（重新支付或取消）。
 	MarkRefunded(outTradeNo string) error
-	// MarkPaymentRefunded 仅把支付单 1成功 -> 3已退款（幂等），不修改订单状态。
+	// MarkPaymentRefunded 仅把支付单 1成功/4退款中 -> 3已退款（幂等），不修改订单状态。
 	// 用于订单已取消/已归还等场景下的重复支付自动退款：钱已原路退回，订单保持原状。
 	MarkPaymentRefunded(outTradeNo string) error
 }
@@ -88,10 +88,10 @@ func (s *orderServiceImpl) MarkRefunded(outTradeNo string) error {
 		return err
 	}
 
-	// 条件更新支付单：仅当 1成功 -> 3已退款，天然幂等
+	// 条件更新支付单：仅当 1成功/4退款中 -> 3已退款，天然幂等
 	n, err := o.QueryTable(new(models.Payment)).
 		Filter("id", pay.Id).
-		Filter("status", models.PaymentStatusSuccess).
+		Filter("status__in", []int{models.PaymentStatusSuccess, models.PaymentStatusRefunding}).
 		Update(map[string]any{"status": models.PaymentStatusRefunded})
 	if err != nil {
 		return err
@@ -128,8 +128,8 @@ func shouldResetOrderOnRefund(orderStatus int, orderPayTradeNo, payTransactionID
 		(orderPayTradeNo == "" || orderPayTradeNo == payTransactionID)
 }
 
-// MarkPaymentRefunded 仅标记支付单已退款（1 -> 3），绝不修改订单状态。
-// 幂等：支付单不在"已成功"状态时条件更新不生效，直接返回成功。
+// MarkPaymentRefunded 仅标记支付单已退款（1成功/4退款中 -> 3），绝不修改订单状态。
+// 幂等：支付单不在成功/退款中状态时条件更新不生效，直接返回成功。
 func (s *orderServiceImpl) MarkPaymentRefunded(outTradeNo string) error {
 	o := ormer()
 	pay := &models.Payment{OutTradeNo: outTradeNo}
@@ -138,7 +138,7 @@ func (s *orderServiceImpl) MarkPaymentRefunded(outTradeNo string) error {
 	}
 	_, err := o.QueryTable(new(models.Payment)).
 		Filter("id", pay.Id).
-		Filter("status", models.PaymentStatusSuccess).
+		Filter("status__in", []int{models.PaymentStatusSuccess, models.PaymentStatusRefunding}).
 		Update(map[string]any{"status": models.PaymentStatusRefunded})
 	return err
 }

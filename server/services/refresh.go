@@ -4,7 +4,9 @@ package services
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
+	"os"
 	"strconv"
 	"sync"
 	"time"
@@ -36,14 +38,35 @@ func redisEnabled() bool {
 	return web.AppConfig.DefaultBool("redis_enabled", false)
 }
 
+// multiInstance 标识是否多实例部署（app.conf multi_instance 或环境变量
+// ITEM_RENTAL_MULTI_INSTANCE=1）。
+func multiInstance() bool {
+	return web.AppConfig.DefaultBool("multi_instance", false) ||
+		os.Getenv("ITEM_RENTAL_MULTI_INSTANCE") == "1"
+}
+
+// ValidateMultiInstanceConfig 多实例部署必须启用 Redis 共享 refresh 会话，
+// 否则各实例会话互不可见（轮换/登出只在本实例生效）。启动时调用，配置错误直接失败。
+func ValidateMultiInstanceConfig() error {
+	if multiInstance() && !redisEnabled() {
+		return errors.New("多实例部署必须设置 redis_enabled=true（共享 refresh 会话）")
+	}
+	return nil
+}
+
 // initRedis 初始化 Redis 连接，sync.Once 保证并发安全（只创建一次）。
+// 超时收紧：Redis 故障时尽快失败，避免请求线程长时间挂起。
 func initRedis() *redis.Client {
 	redisOnce.Do(func() {
 		addr := web.AppConfig.DefaultString("redisaddr", "127.0.0.1:6379")
 		pass := web.AppConfig.DefaultString("redispass", "")
 		rdb = redis.NewClient(&redis.Options{
-			Addr:     addr,
-			Password: pass,
+			Addr:         addr,
+			Password:     pass,
+			DialTimeout:  2 * time.Second,
+			ReadTimeout:  time.Second,
+			WriteTimeout: time.Second,
+			MaxRetries:   1,
 		})
 	})
 	return rdb
@@ -62,7 +85,7 @@ type RefreshTokenStore interface {
 	// Save 记录该用户一个有效 refresh token（jti 标识）；多端并存互不覆盖。
 	Save(uid int64, jti string, exp time.Time) error
 	// Consume 原子地校验并删除该 refresh 会话：存在且未过期返回 true（单次使用，防并发重放）。
-	// Redis 故障时降级放行（返回 true）；会话不存在/已过期返回 false。
+	// Redis 故障时失败关闭（返回 false）；会话不存在/已过期返回 false。
 	Consume(uid int64, jti string) bool
 	// Delete 删除该用户单个 refresh 会话（单端登出）。
 	Delete(uid int64, jti string) error
@@ -172,11 +195,13 @@ func (redisRefreshStore) Save(uid int64, jti string, exp time.Time) error {
 	key := refreshPrefix + strconv.FormatInt(uid, 10)
 	c := initRedis()
 	if err := c.HSet(ctx, key, jti, exp.Unix()).Err(); err != nil {
-		// Redis 不可用：优雅降级，不阻断登录/刷新（与项目现有降级风格一致）
+		// 写入失败必须上报：静默成功会签发无法刷新/跨实例不可见的会话
 		log.Printf("refresh: save failed uid=%d jti=%s: %v", uid, jti, err)
-		return nil
+		return fmt.Errorf("保存 refresh 会话失败: %w", err)
 	}
-	c.Expire(ctx, key, refreshTTL)
+	if err := c.Expire(ctx, key, refreshTTL).Err(); err != nil {
+		log.Printf("refresh: expire failed uid=%d: %v", uid, err)
+	}
 	return nil
 }
 
@@ -184,9 +209,10 @@ func (redisRefreshStore) Consume(uid int64, jti string) bool {
 	key := refreshPrefix + strconv.FormatInt(uid, 10)
 	n, err := initRedis().HDel(ctx, key, jti).Result()
 	if err != nil {
-		// Redis 故障：优雅降级放行（与项目现有降级风格一致；故障窗口内重放无法防御）
+		// Redis 故障：失败关闭（拒绝刷新）。无法校验一次性 jti 时放行会留下
+		// 重放窗口；拒绝后客户端用未过期的 access token 或重新登录即可恢复。
 		log.Printf("refresh: consume failed uid=%d jti=%s: %v", uid, jti, err)
-		return true
+		return false
 	}
 	return n > 0
 }

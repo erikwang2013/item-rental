@@ -93,6 +93,9 @@ services:
   #   volumes:
   #     # 微信商户证书: 宿主机目录只读挂载,路径对应 payments/config.go 的 CertFile/CertKey
   #     - ${WECHAT_CERT_DIR:-/etc/wechat-certs}:/certs:ro
+  #     # 多实例部署: upload_dir 须指向共享存储(如 NFS/云盘挂载),否则各实例上传图片互不可见
+  #     - ${UPLOAD_DIR:-./uploads}:/data/uploads
+  #   # 并设置 app.conf: upload_dir = /data/uploads; multi_instance = true
   #   ports:
   #     - "${APP_PORT:-8080}:8080"
 

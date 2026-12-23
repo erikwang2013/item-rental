@@ -173,7 +173,7 @@ mock 模式(`WECHAT_MOCK=1`)下支付已在统一下单内完成,**`/pay/notify`
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | /health | 健康检查,返回 `{"code":0,"msg":"ok"}` |
+| GET | /health | 健康检查:探测数据库(2s 超时),正常返回 `{"code":0,"msg":"ok"}`;DB 不可用返回 HTTP 503 `{"code":503,"msg":"db unavailable"}` |
 | GET | /static/mascot.svg | 吉祥物 SVG |
 
 ## 7. 错误码

@@ -31,9 +31,15 @@ func main() {
 		panic("支付配置非法: " + err.Error())
 	}
 	_ = services.PiiKey() // 缺失/非法密钥在此 panic，避免首次登录才失败
+	if err := services.ValidateMultiInstanceConfig(); err != nil {
+		panic(err.Error())
+	}
 
 	// 静态资源(吉祥物 etc.)→ GET /static/mascot.svg
 	web.SetStaticPath("/static", "static")
+	// 上传文件根目录可配置（upload_dir，默认 static/uploads）；
+	// 多实例部署指向共享存储时，/static/uploads/* 仍按同一 URL 提供。
+	web.SetStaticPath("/static/uploads", services.UploadDir())
 	web.BConfig.Log.AccessLogs = false
 	print(mascotBanner)
 	web.Run()

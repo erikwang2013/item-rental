@@ -84,7 +84,7 @@ CREATE TABLE IF NOT EXISTS `payments` (
     `transaction_id`  VARCHAR(64)     DEFAULT NULL COMMENT '微信支付单号',
     `channel`         VARCHAR(16)     NOT NULL DEFAULT 'wechat' COMMENT '支付渠道',
     `amount`          DECIMAL(12,2)   NOT NULL COMMENT '支付金额',
-    `status`          TINYINT         NOT NULL DEFAULT 0 COMMENT '0待支付 1成功 2失败 3已退款',
+    `status`          TINYINT         NOT NULL DEFAULT 0 COMMENT '0待支付 1成功 2失败 3已退款 4退款中',
     `raw_callback`    TEXT            COMMENT '微信回调原始报文',
     `created_at`      DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
     `updated_at`      DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,

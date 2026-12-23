@@ -3,7 +3,6 @@ package controllers
 
 import (
 	"errors"
-	"fmt"
 	"strconv"
 	"unicode/utf8"
 
@@ -295,36 +294,9 @@ func (c *OrderController) Cancel() {
 		}
 		return
 	}
-	if err := refundPaidPayment(orm.NewOrm(), id); err != nil {
+	if err := payments.RefundOrderPayments(orm.NewOrm(), id, payments.DefaultGateway(), payments.NewOrderService()); err != nil {
 		c.Fail(500, err.Error())
 		return
 	}
 	c.OK(map[string]string{"msg": "订单已取消"})
-}
-
-// refundPaidPayment 为订单补退款：取最新一条支付成功流水退款，成功后标记支付单已退款。
-// 无成功支付单视为无需退款；DB 错误必须返回，避免静默漏退款。
-func refundPaidPayment(o orm.Ormer, orderID int64) error {
-	var pay models.Payment
-	err := o.QueryTable(new(models.Payment)).
-		Filter("order_id", orderID).
-		Filter("status", models.PaymentStatusSuccess).
-		OrderBy("-id").
-		One(&pay)
-	if err == orm.ErrNoRows {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("查询支付单失败: %s", err.Error())
-	}
-
-	if _, err := payments.DefaultGateway().Refund(payments.RefundReq{
-		OutTradeNo: pay.OutTradeNo,
-		TotalFee:   pay.Amount,
-		RefundFee:  pay.Amount,
-		RefundNo:   payments.RefundNo(pay.OutTradeNo),
-	}); err != nil {
-		return fmt.Errorf("退款失败: %s", err.Error())
-	}
-	return payments.NewOrderService().MarkPaymentRefunded(pay.OutTradeNo)
 }

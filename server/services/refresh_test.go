@@ -297,3 +297,15 @@ func assertNil(t *testing.T, err error, msg string) {
 		t.Fatalf("%s: %v", msg, err)
 	}
 }
+
+// TestValidateMultiInstanceConfig 多实例标识开启但未启用 Redis 时启动校验失败。
+func TestValidateMultiInstanceConfig(t *testing.T) {
+	t.Setenv("ITEM_RENTAL_MULTI_INSTANCE", "")
+	if err := ValidateMultiInstanceConfig(); err != nil {
+		t.Fatalf("单实例不应报错: %v", err)
+	}
+	t.Setenv("ITEM_RENTAL_MULTI_INSTANCE", "1")
+	if err := ValidateMultiInstanceConfig(); err == nil {
+		t.Fatal("多实例未启用 Redis 应报错")
+	}
+}

@@ -2,6 +2,7 @@
 package routers
 
 import (
+	stdctx "context"
 	"log"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/erikwang2013/item-rental/server/controllers"
 	"github.com/erikwang2013/item-rental/server/middleware"
 	"github.com/erikwang2013/item-rental/server/models"
+	"github.com/erikwang2013/item-rental/server/payments"
 	"github.com/erikwang2013/item-rental/server/services"
 )
 
@@ -34,7 +36,7 @@ func init() {
 	models.InitORM()
 
 	// 待支付订单超时清理：每 5 分钟把超过支付窗口的订单置为已取消。
-	// 0 单+成功支付流水是退款/回调处理中（退款接口先抢占订单再调网关），
+	// 0 单+成功/退款中支付流水是退款或回调处理中（退款接口先抢占订单再调网关），
 	// 不能按超时取消，否则退款重试会被 409 阻断；排除这类订单。
 	// 条件更新幂等，多实例并发安全；goroutine 不阻塞启动。
 	go func() {
@@ -45,11 +47,29 @@ func init() {
 			if _, err := orm.NewOrm().Raw(
 				`UPDATE orders o SET o.status=?, o.cancel_reason=?
 				 WHERE o.status=? AND o.created_at<?
-				   AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.order_id=o.id AND p.status=?)`,
-				models.OrderStatusCancelled, "超时未支付", models.OrderStatusPending, cutoff, models.PaymentStatusSuccess,
+				   AND NOT EXISTS (SELECT 1 FROM payments p WHERE p.order_id=o.id AND p.status IN (?, ?))`,
+				models.OrderStatusCancelled, "超时未支付", models.OrderStatusPending, cutoff,
+				models.PaymentStatusSuccess, models.PaymentStatusRefunding,
 			).Exec(); err != nil {
 				log.Printf("清理超时未支付订单失败: %v", err)
 			}
+		}
+	}()
+
+	// 退款补偿对账：重试中断的退款（支付单退款中，或已取消订单仍有成功支付），
+	// 定时补退款。固定退款单号 + 条件更新，多实例并发执行安全；
+	// 启动即执行一次，尽快收敛上次中断留下的中间态。
+	go func() {
+		reconcile := func() {
+			if err := payments.ReconcileRefunds(); err != nil {
+				log.Printf("补退款对账失败: %v", err)
+			}
+		}
+		reconcile()
+		ticker := time.NewTicker(1 * time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			reconcile()
 		}
 	}()
 
@@ -62,8 +82,20 @@ func init() {
 		MaxAge:       600,
 	}))
 
-	// 健康检查（公开）
+	// 健康检查（公开）：探测数据库连通性（2s 超时），DB 不可用返回 503 供负载均衡摘除
 	web.Get("/health", func(ctx *context.Context) {
+		db, err := orm.GetDB("default")
+		if err == nil {
+			qctx, cancel := stdctx.WithTimeout(stdctx.Background(), 2*time.Second)
+			var one int
+			err = db.QueryRowContext(qctx, "SELECT 1").Scan(&one)
+			cancel()
+		}
+		if err != nil {
+			ctx.Output.SetStatus(503)
+			_ = ctx.Output.JSON(map[string]any{"code": 503, "msg": "db unavailable"}, false, false)
+			return
+		}
 		_ = ctx.Output.JSON(map[string]any{"code": 0, "msg": "ok"}, false, false)
 	})
 
